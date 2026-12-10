@@ -453,7 +453,7 @@
     };
 
     // ==================== CONSTANTS ====================
-    const APP_VERSION = 'v169';
+    const APP_VERSION = 'v170';
 
     // Google Places API key — stored in localStorage, set via Settings
     const GOOGLE_PLACES_API_KEY = 'AIzaSyCuc0FLVkdQBRj9B5Fi1RX7vzNTO5VU2sM';
@@ -1251,27 +1251,48 @@
       }
     };
 
-    // Strip large data (photos, attachments, base64) before caching pins to localStorage
+    // Strip large data (photos, attachments, base64) before caching pins to localStorage.
+    // Pins can be huge — attachments, photos, and info_photos all carry base64 payloads.
+    // localStorage has a ~5MB quota per origin, so anything >500 chars on a known blob
+    // field gets stripped. Firestore remains the source of truth; this cache is best-effort.
+    const STRIP_PLACEHOLDER = '[stripped]';
+    const stripBigString = (s) => (typeof s === 'string' && s.length > 500) ? STRIP_PLACEHOLDER : s;
     const stripLargeData = (pins) => {
       return pins.map(p => {
         const slim = { ...p };
-        // Remove base64 photo data — keep photo metadata but not the actual data URLs
+        // photos: may be string, {url}, or {data}
         if (slim.photos && Array.isArray(slim.photos)) {
           slim.photos = slim.photos.map(ph => {
-            if (typeof ph === 'string' && ph.startsWith('data:')) return '[photo]';
-            if (ph && typeof ph === 'object' && ph.url && ph.url.startsWith('data:')) return { ...ph, url: '[photo]' };
+            if (typeof ph === 'string') return stripBigString(ph);
+            if (ph && typeof ph === 'object') {
+              const out = { ...ph };
+              if (out.url) out.url = stripBigString(out.url);
+              if (out.data) out.data = stripBigString(out.data);
+              if (out.dataUrl) out.dataUrl = stripBigString(out.dataUrl);
+              if (out.thumbnail) out.thumbnail = stripBigString(out.thumbnail);
+              return out;
+            }
             return ph;
           });
         }
-        // Remove attachment file data
-        if (slim.attachment && slim.attachment.dataUrl) {
-          slim.attachment = { ...slim.attachment, dataUrl: '[stripped]' };
+        // attachment: { data, name, thumbnail } per CLAUDE.md
+        if (slim.attachment && typeof slim.attachment === 'object') {
+          const a = { ...slim.attachment };
+          if (a.data) a.data = stripBigString(a.data);
+          if (a.dataUrl) a.dataUrl = stripBigString(a.dataUrl);
+          if (a.thumbnail) a.thumbnail = stripBigString(a.thumbnail);
+          slim.attachment = a;
         }
-        // Remove info_photos data URLs
+        // info_photos: array of objects with data/dataUrl/url
         if (slim.info_photos && Array.isArray(slim.info_photos)) {
           slim.info_photos = slim.info_photos.map(ip => {
-            if (ip && ip.dataUrl) return { ...ip, dataUrl: '[stripped]' };
-            return ip;
+            if (!ip || typeof ip !== 'object') return ip;
+            const out = { ...ip };
+            if (out.data) out.data = stripBigString(out.data);
+            if (out.dataUrl) out.dataUrl = stripBigString(out.dataUrl);
+            if (out.url) out.url = stripBigString(out.url);
+            if (out.thumbnail) out.thumbnail = stripBigString(out.thumbnail);
+            return out;
           });
         }
         return slim;
@@ -24401,7 +24422,7 @@
         });
       }
 
-      navigator.serviceWorker.register('/sw.js', { scope: '/' })
+      navigator.serviceWorker.register('sw.js')
         .then(function(reg) {
           console.log('[SW] Registered:', reg.scope);
           // Check for updates periodically (every 30 min while page is open)
