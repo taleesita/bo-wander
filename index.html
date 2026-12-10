@@ -453,7 +453,7 @@
     };
 
     // ==================== CONSTANTS ====================
-    const APP_VERSION = 'v170';
+    const APP_VERSION = 'v171';
 
     // Google Places API key — stored in localStorage, set via Settings
     const GOOGLE_PLACES_API_KEY = 'AIzaSyCuc0FLVkdQBRj9B5Fi1RX7vzNTO5VU2sM';
@@ -1235,19 +1235,17 @@
       }
     });
 
-    // Safe localStorage helper — silently handles QuotaExceededError
+    // Safe localStorage helper — silently handles QuotaExceededError.
+    // Pin cache is a no-op: Firestore has its own IndexedDB persistence (enablePersistence),
+    // so the extra localStorage copy was redundant AND blew the 5MB quota. We also clear
+    // any stale boWanderPins entry from prior versions to free space on first load.
+    try { localStorage.removeItem('boWanderPins'); } catch (e) {}
     const safeSetItem = (key, value) => {
+      if (key === 'boWanderPins') return; // skip — Firestore handles offline
       try {
         localStorage.setItem(key, value);
       } catch (e) {
-        console.warn(`[BoWander] localStorage quota exceeded for "${key}" — clearing cache`);
-        // Try to free space by clearing the largest items first
-        try {
-          localStorage.removeItem('boWanderPins'); // pins are the biggest item
-          localStorage.setItem(key, value); // retry
-        } catch (e2) {
-          console.warn('[BoWander] Still over quota after clearing pins cache:', e2.message);
-        }
+        console.warn(`[BoWander] localStorage quota exceeded for "${key}" — skipping write`);
       }
     };
 

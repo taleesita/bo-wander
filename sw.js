@@ -1,4 +1,4 @@
-const CACHE_NAME = 'bo-wander-v170';
+const CACHE_NAME = 'bo-wander-v171';
 // Bumped to v2 in v162 so stale Carto "API KEY REQUIRED" placeholder tiles get purged.
 // Bumped to v3 in v168 when Carto Voyager returned as the preferred provider (keyed) —
 // forces OSM/MapTiler cached tiles to clear so users see Carto load immediately.
@@ -6,14 +6,24 @@ const CACHE_NAME = 'bo-wander-v170';
 const TILE_CACHE = 'bo-wander-tiles-v3';
 const MAX_TILE_CACHE = 2000;
 
-// Critical CDN resources — app won't render without these
+// Scope-relative URLs. The app is hosted under /bo-wander/, not the site root,
+// so the SW must address the app shell via its scope — not absolute paths that
+// resolve to taleesita.github.io/index.html (404).
+const SCOPE_URL = new URL('./', self.location.href).href;
+const SHELL_URL = new URL('index.html', self.location.href).href;
+
+// Critical CDN resources — app won't render without these.
+// NOTE: cdn.tailwindcss.com does NOT send CORS headers, so cache.add() always
+// fails with a CORS error. It's handled separately below with no-cors mode.
 const CRITICAL_CDN = [
   'https://unpkg.com/react@18/umd/react.production.min.js',
   'https://unpkg.com/react-dom@18/umd/react-dom.production.min.js',
   'https://unpkg.com/@babel/standalone/babel.min.js',
-  'https://cdn.tailwindcss.com',
   'https://unpkg.com/leaflet@1.9.4/dist/leaflet.css',
   'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js',
+];
+const NO_CORS_CDN = [
+  'https://cdn.tailwindcss.com',
 ];
 
 // Optional CDN resources — nice to have offline but not essential
@@ -39,10 +49,10 @@ self.addEventListener('install', event => {
       // 1. Cache the app shell — MUST succeed
       for (let attempt = 0; attempt < 3; attempt++) {
         try {
-          const resp = await fetch('/index.html', { cache: 'no-cache' });
+          const resp = await fetch(SHELL_URL, { cache: 'no-cache' });
           if (resp.ok) {
-            await cache.put('/index.html', resp.clone());
-            await cache.put('/', resp.clone());
+            await cache.put(SHELL_URL, resp.clone());
+            await cache.put(SCOPE_URL, resp.clone());
             appShellCached = true;
             console.log('[SW] App shell cached (attempt ' + (attempt + 1) + ')');
             break;
@@ -60,10 +70,10 @@ self.addEventListener('install', event => {
         for (const name of names) {
           if (name.startsWith('bo-wander-v') && name !== CACHE_NAME) {
             const oldCache = await caches.open(name);
-            const oldResp = await oldCache.match('/index.html');
+            const oldResp = (await oldCache.match(SHELL_URL)) || (await oldCache.match(SCOPE_URL));
             if (oldResp) {
-              await cache.put('/index.html', oldResp.clone());
-              await cache.put('/', oldResp.clone());
+              await cache.put(SHELL_URL, oldResp.clone());
+              await cache.put(SCOPE_URL, oldResp.clone());
               appShellCached = true;
               console.log('[SW] Copied app shell from old cache:', name);
               break;
@@ -102,6 +112,17 @@ self.addEventListener('install', event => {
         })
       );
 
+      // 4. Cache no-cors CDN (e.g. Tailwind) as opaque responses — don't block
+      await Promise.allSettled(
+        NO_CORS_CDN.map(async url => {
+          try {
+            const req = new Request(url, { mode: 'no-cors' });
+            const resp = await fetch(req);
+            await cache.put(req, resp);
+          } catch (e) {}
+        })
+      );
+
       console.log('[SW] Install complete, app shell cached:', appShellCached);
       self.skipWaiting();
     })()
@@ -112,15 +133,15 @@ self.addEventListener('activate', event => {
   event.waitUntil(
     (async () => {
       const cache = await caches.open(CACHE_NAME);
-      let hasAppShell = !!(await cache.match('/index.html'));
+      let hasAppShell = !!(await cache.match(SHELL_URL));
 
       if (!hasAppShell) {
         console.warn('[SW] New cache missing app shell at activation!');
         try {
-          const resp = await fetch('/index.html', { cache: 'no-cache' });
+          const resp = await fetch(SHELL_URL, { cache: 'no-cache' });
           if (resp.ok) {
-            await cache.put('/index.html', resp.clone());
-            await cache.put('/', resp.clone());
+            await cache.put(SHELL_URL, resp.clone());
+            await cache.put(SCOPE_URL, resp.clone());
             hasAppShell = true;
           }
         } catch (e) {
@@ -128,10 +149,10 @@ self.addEventListener('activate', event => {
           for (const name of names) {
             if (name.startsWith('bo-wander-v') && name !== CACHE_NAME) {
               const oldCache = await caches.open(name);
-              const oldResp = await oldCache.match('/index.html');
+              const oldResp = (await oldCache.match(SHELL_URL)) || (await oldCache.match(SCOPE_URL));
               if (oldResp) {
-                await cache.put('/index.html', oldResp.clone());
-                await cache.put('/', oldResp.clone());
+                await cache.put(SHELL_URL, oldResp.clone());
+                await cache.put(SCOPE_URL, oldResp.clone());
                 hasAppShell = true;
                 console.log('[SW] Rescued app shell from:', name);
                 break;
@@ -202,6 +223,14 @@ async function findInAnyCacheByPath(path) {
   return null;
 }
 
+// Legacy path fallback — old caches may still key under /index.html and /
+async function findAppShell() {
+  return (await findInAnyCacheByPath(SHELL_URL))
+      || (await findInAnyCacheByPath(SCOPE_URL))
+      || (await findInAnyCacheByPath('/index.html'))
+      || (await findInAnyCacheByPath('/'));
+}
+
 // Helper: find cached response across all caches (for CDN resources)
 async function findInAnyCache(request) {
   return await caches.match(request) || null;
@@ -219,16 +248,15 @@ self.addEventListener('fetch', event => {
     event.respondWith(
       (async () => {
         // 1. Try cache IMMEDIATELY — no network wait
-        const cached = await findInAnyCacheByPath('/index.html')
-                    || await findInAnyCacheByPath('/');
+        const cached = await findAppShell();
 
         if (cached) {
           // Fire-and-forget background update — does NOT block response
-          fetch('/index.html', { cache: 'no-cache' }).then(resp => {
+          fetch(SHELL_URL, { cache: 'no-cache' }).then(resp => {
             if (resp && resp.ok) {
               caches.open(CACHE_NAME).then(cache => {
-                cache.put('/', resp.clone());
-                cache.put('/index.html', resp.clone());
+                cache.put(SCOPE_URL, resp.clone());
+                cache.put(SHELL_URL, resp.clone());
               });
             }
           }).catch(() => {}); // silently ignore — we're serving cached
@@ -241,8 +269,8 @@ self.addEventListener('fetch', event => {
           const resp = await fetch(event.request);
           if (resp.ok) {
             const cache = await caches.open(CACHE_NAME);
-            await cache.put('/', resp.clone());
-            await cache.put('/index.html', resp.clone());
+            await cache.put(SCOPE_URL, resp.clone());
+            await cache.put(SHELL_URL, resp.clone());
           }
           return resp;
         } catch (e) {
